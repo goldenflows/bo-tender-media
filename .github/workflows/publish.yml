@@ -1,0 +1,37 @@
+name: publish-instagram
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: publish-instagram
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip when nothing is waiting
+        id: check
+        run: |
+          if ls jobs/*/job.json >/dev/null 2>&1; then echo "has=1" >> "$GITHUB_OUTPUT"; fi
+      - name: Publish due posts
+        if: steps.check.outputs.has == '1'
+        env:
+          META_TOKEN: ${{ secrets.META_TOKEN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 publisher/cloud_publish.py
+      - name: Save results
+        if: steps.check.outputs.has == '1'
+        run: |
+          git config user.name "publisher-bot"
+          git config user.email "publisher-bot@users.noreply.github.com"
+          git add jobs
+          if ! git diff --cached --quiet; then
+            git commit -m "publish results"
+            for i in 1 2 3; do git pull --rebase -q && git push -q && break; sleep 5; done
+          fi
