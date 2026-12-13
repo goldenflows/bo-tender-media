@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -25,6 +26,7 @@ JOBS = Path("jobs")
 TOKEN = os.environ.get("META_TOKEN", "")
 TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
+WAIT_LIMIT = 5 * 3600  # one Actions job may run 6h at most
 EXPIRE_AFTER = timedelta(hours=20)  # containers / approvals are not meant to live longer
 
 
@@ -116,22 +118,39 @@ def publish(job_dir: Path, job: dict) -> dict:
     return graph("GET", media_id, fields="id,permalink,timestamp")
 
 
-def main() -> int:
-    if not TOKEN:
-        print("META_TOKEN secret is missing")
-        return 1
-    now = datetime.now(timezone.utc)
+def git_sync(message: str | None = None) -> None:
+    """Pull new jobs; with a message, also commit and push results at once (so a post is never repeated)."""
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return
+    run = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True)
+    if message:
+        run("config", "user.name", "publisher-bot")
+        run("config", "user.email", "publisher-bot@users.noreply.github.com")
+        run("add", "jobs")
+        run("commit", "-m", message)
+    for _ in range(3):
+        if run("pull", "--rebase", "--autostash", "-q").returncode == 0 and (not message or run("push", "-q").returncode == 0):
+            return
+        time.sleep(5)
+    print("git sync failed")
+
+
+def process(now: datetime) -> list[datetime]:
+    """Publish everything that is due. Returns the times of the jobs still waiting."""
+    waiting: list[datetime] = []
     for job_file in sorted(JOBS.glob("*/job.json")):
         job_dir = job_file.parent
         if (job_dir / "result.json").exists():
             continue
         job = json.loads(job_file.read_text("utf-8"))
         when = datetime.fromisoformat(job["scheduled_at"])
-        if now < when:
-            print(f"{job_dir.name}: waiting until {job['scheduled_at']}")
+        retry = datetime.fromisoformat(job["_retry_at"]) if job.get("_retry_at") else when
+        if now < max(when, retry):
+            waiting.append(max(when, retry))
             continue
         if now - when > EXPIRE_AFTER:
             save(job_dir, "result.json", {"ok": False, "error": "예약 시각이 너무 지나 게시하지 않았습니다", "at": now.isoformat()})
+            git_sync(f"expired {job_dir.name}")
             telegram(f"⚠️ 예약 시각이 너무 지나 게시하지 않았어요 ({job_dir.name}). 다시 승인해 주세요.")
             continue
         attempts = int(job.get("_attempts", 0)) + 1
@@ -139,19 +158,48 @@ def main() -> int:
             info = publish(job_dir, job)
             save(job_dir, "result.json", {"ok": True, "media_id": info.get("id"), "permalink": info.get("permalink"),
                                           "timestamp": info.get("timestamp"), "at": now.isoformat()})
+            git_sync(f"published {job_dir.name}")
             late = int((now - when).total_seconds() // 60)
             telegram(f"✅ 인스타그램 게시 완료: {info.get('permalink')}" + (f"\n(예정보다 {late}분 늦음)" if late > 15 else ""))
             print(f"{job_dir.name}: published {info.get('permalink')}")
         except Fail as exc:
             print(f"{job_dir.name}: attempt {attempts} failed: {exc}")
             job["_attempts"] = attempts
+            job["_retry_at"] = (now + timedelta(minutes=5)).isoformat()
             save(job_dir, "job.json", job)
             if attempts >= 4:
                 save(job_dir, "result.json", {"ok": False, "error": str(exc)[:500], "at": now.isoformat()})
                 telegram(f"❌ 인스타그램 게시 실패 ({job_dir.name}): {str(exc)[:300]}")
-            elif attempts == 2:
-                telegram(f"⏳ 게시가 잠깐 지연되고 있어요. 5분마다 다시 시도합니다. ({str(exc)[:150]})")
-    return 0
+            else:
+                waiting.append(now + timedelta(minutes=5))
+                if attempts == 2:
+                    telegram(f"⏳ 게시가 잠깐 지연되고 있어요. 5분마다 다시 시도합니다. ({str(exc)[:150]})")
+            git_sync(f"attempt {attempts} {job_dir.name}")
+    return waiting
+
+
+def main() -> int:
+    """Stay alive until every approved post is out: GitHub's cron is often hours late, so it can't be the clock."""
+    if not TOKEN:
+        print("META_TOKEN secret is missing")
+        return 1
+    stop = time.monotonic() + WAIT_LIMIT
+    announced = None
+    while True:
+        git_sync()
+        waiting = process(datetime.now(timezone.utc))
+        if not waiting:
+            return 0
+        nxt = min(waiting)
+        if nxt != announced:
+            print(f"waiting until {nxt.isoformat()}", flush=True)
+            announced = nxt
+        if time.monotonic() >= stop:
+            if out := os.environ.get("GITHUB_OUTPUT"):
+                with open(out, "a") as fh:
+                    fh.write("again=1\n")  # the workflow starts a fresh waiter
+            return 0
+        time.sleep(max(5, min(30, (nxt - datetime.now(timezone.utc)).total_seconds())))
 
 
 if __name__ == "__main__":
