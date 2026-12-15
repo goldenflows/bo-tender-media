@@ -94,7 +94,10 @@ def publish(job_dir: Path, job: dict) -> dict:
         status = graph("GET", container, fields="status_code").get("status_code", "")
         if status in ("ERROR", "EXPIRED"):
             container = None
-    if not container:
+    if not container and job.get("video"):
+        container = upload_reel(job_dir, job)
+        save(job_dir, "state.json", {"container_id": container})
+    elif not container:
         children = [graph("POST", f"{ig}/media", image_url=u, is_carousel_item="true")["id"] for u in job["images"]]
         container = graph("POST", f"{ig}/media", media_type="CAROUSEL", children=",".join(children),
                           caption=job["caption"])["id"]
@@ -116,6 +119,24 @@ def publish(job_dir: Path, job: dict) -> dict:
         if not media_id:
             raise Fail("게시 상태를 확인하지 못했습니다")
     return graph("GET", media_id, fields="id,permalink,timestamp")
+
+
+def upload_reel(job_dir: Path, job: dict) -> str:
+    """REELS container + resumable upload of the video file itself; the thumbnail is the cover."""
+    c = graph("POST", f"{job['ig_user_id']}/media", media_type="REELS", upload_type="resumable",
+              caption=job["caption"], cover_url=job["images"][0], share_to_feed="true")
+    data = (job_dir / job["video"]).read_bytes()
+    url = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/v27.0/{c['id']}"
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "Authorization": f"OAuth {TOKEN}", "offset": "0", "file_size": str(len(data))})
+    try:
+        with urllib.request.urlopen(req, timeout=900) as r:
+            r.read()
+    except urllib.error.HTTPError as e:
+        raise Fail(f"video upload: HTTP {e.code} {e.read().decode(errors='replace')[:300]}") from None
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise Fail(f"network error during video upload: {e}") from None
+    return c["id"]
 
 
 def git_sync(message: str | None = None) -> None:
