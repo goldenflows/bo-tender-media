@@ -124,7 +124,8 @@ def publish(job_dir: Path, job: dict) -> dict:
 def upload_reel(job_dir: Path, job: dict) -> str:
     """REELS container + resumable upload of the video file itself; the thumbnail is the cover."""
     c = graph("POST", f"{job['ig_user_id']}/media", media_type="REELS", upload_type="resumable",
-              caption=job["caption"], cover_url=job["images"][0], share_to_feed="true")
+              caption=job["caption"], cover_url=job["images"][0],
+              share_to_feed="false" if job.get("share_to_feed") is False else "true")
     data = (job_dir / job["video"]).read_bytes()
     url = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/v27.0/{c['id']}"
     req = urllib.request.Request(url, data=data, method="POST", headers={
@@ -177,6 +178,11 @@ def process(now: datetime) -> list[datetime]:
         attempts = int(job.get("_attempts", 0)) + 1
         try:
             info = publish(job_dir, job)
+            if job.get("first_comment") and info.get("id"):
+                try:  # 첫 댓글 실패는 게시 실패로 치지 않는다
+                    graph("POST", f"{info['id']}/comments", message=job["first_comment"])
+                except Exception as exc:
+                    print(f"{job_dir.name}: first comment failed: {exc}")
             save(job_dir, "result.json", {"ok": True, "media_id": info.get("id"), "permalink": info.get("permalink"),
                                           "timestamp": info.get("timestamp"), "at": now.isoformat()})
             git_sync(f"published {job_dir.name}")
