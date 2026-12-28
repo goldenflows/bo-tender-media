@@ -1,0 +1,23 @@
+name: telegram-relay
+# 텔레그램 승인 버튼·수정 메시지를 5분마다 받아서 비공개 카드뉴스 공장에 넘긴다. (공개 저장소라 실행 시간 무료)
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: telegram-relay
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Relay
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          FACTORY_TOKEN: ${{ secrets.FACTORY_DISPATCH_TOKEN }}
+          FACTORY_REPO: ${{ secrets.FACTORY_REPO }}
+        run: python3 publisher/telegram_relay.py
