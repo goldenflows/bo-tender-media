@@ -1,0 +1,5 @@
+{
+ "ok": false,
+ "error": "video upload: HTTP 400 {\"debug_info\":{\"retriable\":false,\"type\":\"ProcessingFailedError\",\"message\":\"Request processing failed\"}}",
+ "at": "2027-01-01T04:00:01.389011+00:00"
+}
